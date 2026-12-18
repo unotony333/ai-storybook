@@ -3,25 +3,27 @@ import "server-only";
 import { ProviderSettings } from "./provider";
 import { isAITimeout } from "./ai-call";
 
-// Ranked preference of free OpenRouter models. The picker tries these first
-// (when /v1/models still lists them and they support JSON mode), then any
-// other free model that does. IDs change over time; stale entries are skipped.
-// Ranked by real 5-page story runs through the app's prompt (2026-12):
-// gemma-4-31b finished in ~18-19s; gemma-4-26b is the same family but was
-// often rate-limited; nemotron-3.5-super-vl is fast (~11s) but sometimes
-// returns malformed JSON, so it is last.
-const PREFERRED_FREE_MODELS = [
-  "google/gemma-4-31b-it:free",
-  "google/gemma-4-26b-a4b-it:free",
-  "nvidia/nemotron-3.5-super-vl:free",
-];
+// There is no hard-coded model list: free models come and go too often (a
+// list written in 2026-05 had no live entry by 2026-12). The picker reads the
+// free models from /v1/models and ranks them by OpenRouter's own live stats
+// for the last 30 minutes (uptime, latency, throughput) from each model's
+// /endpoints. Those are metadata calls and spend no free-tier quota.
 
 // Nearly every free model is a reasoning model, and with thinking on they
-// often outlast the route's ~55s budget. Ask OpenRouter to turn it off, in
-// the ping too: models that can't ("Reasoning is mandatory") then fail the
-// ping and are skipped.
-const DEFAULT_EXTRA_BODY = { reasoning: { enabled: false } };
+// often outlast the route's ~55s budget. Ask OpenRouter to turn it off. Some
+// models refuse ("Reasoning is mandatory"); those are used with thinking on,
+// and the speed ranking below already drops the ones that are too slow.
+const REASONING_OFF = { reasoning: { enabled: false } };
 
+// Rough completion size of a 5-page story with reasoning off (~750 tokens
+// measured), used to turn latency + throughput into an expected duration.
+const EXPECTED_STORY_TOKENS = 1_000;
+// Skip models expected to need more than this: the route has ~55s in all.
+const MAX_EXPECTED_SECONDS = 40;
+// Skip endpoints that were up less than this share of the last 30 minutes.
+const MIN_UPTIME_30M = 80;
+const MAX_STATS_LOOKUPS = 15;
+const STATS_TIMEOUT_MS = 4_000;
 const MAX_CANDIDATES = 8;
 const MODELS_FETCH_TIMEOUT_MS = 5_000;
 const PING_TIMEOUT_MS = 5_000;
@@ -34,6 +36,12 @@ interface OpenRouterModel {
   pricing?: { prompt?: string; completion?: string };
   supported_parameters?: string[];
   architecture?: { output_modalities?: string[] };
+}
+
+export interface EndpointStats {
+  uptime_last_30m?: number | null;
+  latency_last_30m?: { p50?: number | null } | null; // ms to first token
+  throughput_last_30m?: { p50?: number | null } | null; // tokens per second
 }
 
 export type DefaultProviderResult =
@@ -58,9 +66,16 @@ function isCoolingDown(id: string): boolean {
 }
 let inFlight: Promise<ProviderSettings | null> | null = null;
 
-async function pingModel(apiKey: string, modelId: string, timeoutMs: number): Promise<boolean> {
+type PingResult = "ok" | "ok-reasoning-on" | "fail";
+
+async function postPing(
+  apiKey: string,
+  modelId: string,
+  extra: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<Response | null> {
   try {
-    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    return await fetch("https://openrouter.ai/api/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -70,14 +85,24 @@ async function pingModel(apiKey: string, modelId: string, timeoutMs: number): Pr
         model: modelId,
         messages: [{ role: "user", content: "ok" }],
         max_tokens: 1,
-        ...DEFAULT_EXTRA_BODY,
+        ...extra,
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    return res.ok;
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function pingModel(apiKey: string, modelId: string, deadline: number): Promise<PingResult> {
+  const timeout = () => Math.min(PING_TIMEOUT_MS, deadline - Date.now());
+  const off = await postPing(apiKey, modelId, REASONING_OFF, timeout());
+  if (off?.ok) return "ok";
+  if (off?.status !== 400 || timeout() < 1_000) return "fail";
+  const body = await off.text().catch(() => "");
+  if (!/reasoning is mandatory/i.test(body)) return "fail";
+  const on = await postPing(apiKey, modelId, {}, timeout());
+  return on?.ok ? "ok-reasoning-on" : "fail";
 }
 
 function isFreeJSONModel(m: OpenRouterModel): boolean {
@@ -97,36 +122,113 @@ function isFreeJSONModel(m: OpenRouterModel): boolean {
   return true;
 }
 
-export function orderCandidates(models: OpenRouterModel[]): string[] {
-  const ids = models
+/** Free JSON-capable text models, in OpenRouter's order, minus cooling-down ones. */
+export function filterCandidates(models: OpenRouterModel[]): string[] {
+  return models
     .filter(isFreeJSONModel)
     .map((m) => m.id)
     .filter((id) => !isCoolingDown(id));
-  const available = new Set(ids);
-  const ordered = PREFERRED_FREE_MODELS.filter((id) => available.has(id));
-  for (const id of ids) {
-    if (ordered.length >= MAX_CANDIDATES) break;
-    if (!ordered.includes(id)) ordered.push(id);
-  }
-  return ordered;
 }
 
-async function pickFreeModel(apiKey: string): Promise<string | null> {
+/**
+ * Expected seconds for a story on the best endpoint of a model, from
+ * OpenRouter's live stats. null when there are no stats to judge by;
+ * Infinity when every endpoint is mostly down.
+ */
+export function expectedSeconds(endpoints: EndpointStats[]): number | null {
+  let best: number | null = null;
+  let sawStats = false;
+  for (const e of endpoints) {
+    const latency = e.latency_last_30m?.p50;
+    const throughput = e.throughput_last_30m?.p50;
+    if (!latency || !throughput) continue;
+    sawStats = true;
+    if ((e.uptime_last_30m ?? 100) < MIN_UPTIME_30M) continue;
+    const s = latency / 1000 + EXPECTED_STORY_TOKENS / throughput;
+    if (best === null || s < best) best = s;
+  }
+  if (best !== null) return best;
+  return sawStats ? Infinity : null;
+}
+
+/**
+ * Order candidates fastest first by expected duration. Models without stats
+ * keep OpenRouter's order after the measured ones; models expected to be too
+ * slow, or mostly down, are dropped.
+ */
+export function rankCandidates(
+  ids: string[],
+  stats: Map<string, EndpointStats[] | null>,
+): { id: string; seconds: number | null }[] {
+  const measured: { id: string; seconds: number }[] = [];
+  const unknown: { id: string; seconds: null }[] = [];
+  for (const id of ids) {
+    const eps = stats.get(id);
+    const seconds = eps ? expectedSeconds(eps) : null;
+    if (seconds === null) unknown.push({ id, seconds: null });
+    else if (seconds <= MAX_EXPECTED_SECONDS) measured.push({ id, seconds });
+  }
+  measured.sort((a, b) => a.seconds - b.seconds);
+  return [...measured, ...unknown].slice(0, MAX_CANDIDATES);
+}
+
+async function fetchEndpointStats(id: string): Promise<EndpointStats[] | null> {
+  try {
+    const res = await fetch(`https://openrouter.ai/api/v1/models/${id}/endpoints`, {
+      signal: AbortSignal.timeout(STATS_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { data?: { endpoints?: EndpointStats[] } };
+    return data.data?.endpoints ?? null;
+  } catch {
+    return null;
+  }
+}
+
+interface PickedModel {
+  model: string;
+  structuredOutput: ProviderSettings["structuredOutput"];
+  extraBody?: Record<string, unknown>;
+}
+
+async function pickFreeModel(apiKey: string): Promise<PickedModel | null> {
   const deadline = Date.now() + PICK_BUDGET_MS;
   const res = await fetch("https://openrouter.ai/api/v1/models", {
     signal: AbortSignal.timeout(MODELS_FETCH_TIMEOUT_MS),
   });
   if (!res.ok) return null;
   const data = (await res.json()) as { data: OpenRouterModel[] };
-  const candidates = orderCandidates(data.data ?? []);
+  const models = data.data ?? [];
+  const ids = filterCandidates(models).slice(0, MAX_STATS_LOOKUPS);
+  const stats = new Map(
+    await Promise.all(ids.map(async (id) => [id, await fetchEndpointStats(id)] as const)),
+  );
+  const ranked = rankCandidates(ids, stats);
+  console.log(
+    `[provider-server] ranked: ${ranked
+      .map((c) => `${c.id} (${c.seconds === null ? "no stats" : `~${Math.round(c.seconds)}s`})`)
+      .join(", ") || "none"}`,
+  );
 
-  // Ping one at a time in preference order and stop at the first that works:
+  // Ping one at a time, fastest first, and stop at the first that works:
   // every ping spends free-tier quota, so don't fire them all at once.
-  for (const id of candidates) {
-    const left = deadline - Date.now();
-    if (left < 1_000) break;
-    if (await pingModel(apiKey, id, Math.min(PING_TIMEOUT_MS, left))) return id;
-    console.log(`[provider-server] ${id} unavailable`);
+  for (const { id } of ranked) {
+    if (deadline - Date.now() < 1_000) break;
+    const ping = await pingModel(apiKey, id, deadline);
+    if (ping === "fail") {
+      console.log(`[provider-server] ${id} unavailable`);
+      continue;
+    }
+    const meta = models.find((m) => m.id === id);
+    return {
+      model: id,
+      // Strict JSON schema where the model supports it: without it some
+      // models return mangled keys (e.g. '": pages"') or too few pages.
+      structuredOutput: meta?.supported_parameters?.includes("structured_outputs")
+        ? "json_schema"
+        : "json_object",
+      extraBody: ping === "ok" ? REASONING_OFF : undefined,
+    };
   }
   return null;
 }
@@ -138,17 +240,21 @@ export async function getDefaultProvider(): Promise<DefaultProviderResult> {
 
   const override = process.env.OPENROUTER_DEFAULT_MODEL;
   if (override) {
-    cached = buildProvider(apiKey, override);
+    // Pinned on purpose: keep the plain settings, which suit any model.
+    cached = buildProvider(apiKey, { model: override, structuredOutput: "json_object" });
     return { provider: cached };
   }
 
   if (!inFlight) {
     inFlight = (async () => {
       try {
-        const model = await pickFreeModel(apiKey);
-        if (!model) return null;
-        console.log(`[provider-server] selected default model: ${model}`);
-        cached = buildProvider(apiKey, model);
+        const picked = await pickFreeModel(apiKey);
+        if (!picked) return null;
+        console.log(
+          `[provider-server] selected default model: ${picked.model}` +
+            ` (${picked.structuredOutput}, reasoning ${picked.extraBody ? "off" : "on"})`,
+        );
+        cached = buildProvider(apiKey, picked);
         return cached;
       } catch (e) {
         console.error("[provider-server] pickFreeModel failed:", e);
@@ -211,15 +317,15 @@ export async function withDefaultProvider<T>(
   }
 }
 
-function buildProvider(apiKey: string, model: string): ProviderSettings {
+function buildProvider(apiKey: string, picked: PickedModel): ProviderSettings {
   return {
     id: "openrouter",
     name: "OpenRouter",
     baseURL: "https://openrouter.ai/api/v1",
     apiKey,
-    model,
+    model: picked.model,
     isLocal: false,
-    structuredOutput: "json_object",
-    extraBody: DEFAULT_EXTRA_BODY,
+    structuredOutput: picked.structuredOutput,
+    ...(picked.extraBody ? { extraBody: picked.extraBody } : {}),
   };
 }
