@@ -12,6 +12,9 @@ interface Body {
   provider?: ProviderSettings;
 }
 
+// Free models can be slow; give the function room instead of the platform default.
+export const maxDuration = 60;
+
 export async function POST(req: NextRequest) {
   let body: Body;
   try {

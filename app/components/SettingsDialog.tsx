@@ -11,6 +11,7 @@ import {
   emptyCustomSettings,
   presetToSettings,
 } from "@/app/lib/provider";
+import { readJSON } from "@/app/lib/read-json";
 
 type TestState =
   | { status: "idle" }
@@ -96,7 +97,7 @@ export function SettingsDialog({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ provider: settings }),
         });
-        const data: { ok?: boolean; error?: string } = await res.json();
+        const data = await readJSON<{ ok?: boolean; error?: string }>(res);
         if (!res.ok || !data.ok) throw new Error(data.error ?? "連線失敗");
       }
       setTest({ status: "ok" });

@@ -10,6 +10,7 @@ import { friendlyAIError } from "./lib/ai-call";
 import { loadProvider } from "./lib/provider-storage";
 import { loadDraft, saveDraft } from "./lib/storage";
 import { PromptLang, StoryPage } from "./lib/types";
+import { readJSON } from "@/app/lib/read-json";
 
 export default function Home() {
   const router = useRouter();
@@ -43,7 +44,7 @@ export default function Home() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ outline, promptLang, provider: provider ?? undefined }),
         });
-        const data: { pages?: StoryPage[]; error?: string } = await res.json();
+        const data = await readJSON<{ pages?: StoryPage[]; error?: string }>(res);
         if (!res.ok || !data.pages) {
           throw new Error(data.error ?? "生成失敗");
         }

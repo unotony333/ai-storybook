@@ -19,6 +19,10 @@ export async function callAI<T>(opts: CallAIOptions): Promise<T> {
     apiKey: provider.apiKey || "no-key",
     defaultHeaders: provider.headers,
     dangerouslyAllowBrowser: true,
+    // On the server, fail before the platform's maxDuration (60s) kills the
+    // function, so the client gets a JSON error instead of a plain-text page.
+    // The SDK default (10 min, 2 retries) would always outlive it.
+    ...(typeof window === "undefined" ? { timeout: 50_000, maxRetries: 0 } : {}),
   });
 
   const finalSystem = buildSystemPrompt(systemPrompt, provider.structuredOutput, schemaDescription);
@@ -100,6 +104,9 @@ export function friendlyAIError(e: unknown): string {
   }
   if (status === 403) {
     return "權限不足 (403)：API Key 沒有存取此模型的權限。";
+  }
+  if (e instanceof OpenAI.APIConnectionTimeoutError) {
+    return "AI 回應逾時：模型太慢或忙碌中，請稍後再試，或在右上角改用其他模型。";
   }
   if (status === 404) {
     return "找不到模型或端點 (404)：請確認 Base URL 與模型名稱正確。";

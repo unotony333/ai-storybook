@@ -15,6 +15,7 @@ import {
   saveDraft,
 } from "@/app/lib/storage";
 import { Storybook, type StoryPage } from "@/app/lib/types";
+import { readJSON } from "@/app/lib/read-json";
 
 export default function StoryPage() {
   const router = useRouter();
@@ -88,7 +89,7 @@ export default function StoryPage() {
             provider: provider ?? undefined,
           }),
         });
-        const data: { page?: StoryPage; error?: string } = await res.json();
+        const data = await readJSON<{ page?: StoryPage; error?: string }>(res);
         if (!res.ok || !data.page) {
           throw new Error(data.error ?? "重新生成失敗");
         }
