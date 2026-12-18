@@ -27,30 +27,45 @@ export function remainingAITimeout(startedAt: number): number {
 export async function callAI<T>(opts: CallAIOptions): Promise<T> {
   const { provider, systemPrompt, userMessage, schemaName, schema, schemaDescription, timeoutMs } = opts;
 
+  const isServer = typeof window === "undefined";
+  // On the server, fail before the platform's maxDuration (60s) kills the
+  // function, so the client gets a JSON error instead of a plain-text page.
+  // The SDK's own `timeout` is not enough: it stops counting once response
+  // headers arrive, and OpenRouter sends headers at once and then keeps the
+  // body open with whitespace until the model finishes. An AbortSignal also
+  // cancels reading the body.
+  const deadline = isServer
+    ? AbortSignal.timeout(timeoutMs ?? SERVER_AI_TIMEOUT_MS)
+    : undefined;
+
   const client = new OpenAI({
     baseURL: provider.baseURL,
     apiKey: provider.apiKey || "no-key",
     defaultHeaders: provider.headers,
     dangerouslyAllowBrowser: true,
-    // On the server, fail before the platform's maxDuration (60s) kills the
-    // function, so the client gets a JSON error instead of a plain-text page.
-    // The SDK default (10 min, 2 retries) would always outlive it.
-    ...(typeof window === "undefined"
-      ? { timeout: timeoutMs ?? SERVER_AI_TIMEOUT_MS, maxRetries: 0 }
-      : {}),
+    ...(isServer ? { maxRetries: 0 } : {}),
   });
 
   const finalSystem = buildSystemPrompt(systemPrompt, provider.structuredOutput, schemaDescription);
   const responseFormat = buildResponseFormat(provider.structuredOutput, schemaName, schema);
 
-  const completion = await client.chat.completions.create({
-    model: provider.model,
-    messages: [
-      { role: "system", content: finalSystem },
-      { role: "user", content: userMessage },
-    ],
-    ...(responseFormat ? { response_format: responseFormat } : {}),
-  });
+  let completion: OpenAI.Chat.Completions.ChatCompletion;
+  try {
+    completion = await client.chat.completions.create(
+      {
+        model: provider.model,
+        messages: [
+          { role: "system", content: finalSystem },
+          { role: "user", content: userMessage },
+        ],
+        ...(responseFormat ? { response_format: responseFormat } : {}),
+      },
+      deadline ? { signal: deadline } : undefined,
+    );
+  } catch (e) {
+    if (deadline?.aborted) throw new OpenAI.APIConnectionTimeoutError();
+    throw e;
+  }
 
   const message = completion.choices[0]?.message as
     | { content?: string | null; reasoning_content?: string | null; reasoning?: string | null }
