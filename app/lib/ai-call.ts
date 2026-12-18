@@ -9,10 +9,23 @@ export interface CallAIOptions {
   schemaName: string;
   schema: Record<string, unknown>;
   schemaDescription: string;
+  /** Server-side request timeout; defaults to SERVER_AI_TIMEOUT_MS. */
+  timeoutMs?: number;
+}
+
+// API routes set maxDuration = 60. Keep AI calls inside this budget so the
+// route can still answer with a JSON error before the platform kills it.
+export const ROUTE_BUDGET_MS = 55_000;
+const SERVER_AI_TIMEOUT_MS = 50_000;
+const MIN_AI_TIMEOUT_MS = 5_000;
+
+/** Time left for the AI call, given when the route started handling the request. */
+export function remainingAITimeout(startedAt: number): number {
+  return Math.max(MIN_AI_TIMEOUT_MS, ROUTE_BUDGET_MS - (Date.now() - startedAt));
 }
 
 export async function callAI<T>(opts: CallAIOptions): Promise<T> {
-  const { provider, systemPrompt, userMessage, schemaName, schema, schemaDescription } = opts;
+  const { provider, systemPrompt, userMessage, schemaName, schema, schemaDescription, timeoutMs } = opts;
 
   const client = new OpenAI({
     baseURL: provider.baseURL,
@@ -22,7 +35,9 @@ export async function callAI<T>(opts: CallAIOptions): Promise<T> {
     // On the server, fail before the platform's maxDuration (60s) kills the
     // function, so the client gets a JSON error instead of a plain-text page.
     // The SDK default (10 min, 2 retries) would always outlive it.
-    ...(typeof window === "undefined" ? { timeout: 50_000, maxRetries: 0 } : {}),
+    ...(typeof window === "undefined"
+      ? { timeout: timeoutMs ?? SERVER_AI_TIMEOUT_MS, maxRetries: 0 }
+      : {}),
   });
 
   const finalSystem = buildSystemPrompt(systemPrompt, provider.structuredOutput, schemaDescription);
@@ -93,6 +108,15 @@ function buildResponseFormat(
   return undefined;
 }
 
+// instanceof alone misses the error when two copies of the SDK are loaded
+// (ESM + CJS), and the SDK leaves .name as plain "Error".
+export function isAITimeout(e: unknown): boolean {
+  return (
+    e instanceof OpenAI.APIConnectionTimeoutError ||
+    (e as object | null)?.constructor?.name === "APIConnectionTimeoutError"
+  );
+}
+
 export function friendlyAIError(e: unknown): string {
   const status = (e as { status?: number })?.status;
   const baseMsg = e instanceof Error ? e.message : "未知錯誤";
@@ -105,7 +129,7 @@ export function friendlyAIError(e: unknown): string {
   if (status === 403) {
     return "權限不足 (403)：API Key 沒有存取此模型的權限。";
   }
-  if (e instanceof OpenAI.APIConnectionTimeoutError) {
+  if (isAITimeout(e)) {
     return "AI 回應逾時：模型太慢或忙碌中，請稍後再試，或在右上角改用其他模型。";
   }
   if (status === 404) {

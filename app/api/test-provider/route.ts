@@ -27,12 +27,15 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const provider = body.provider ?? (await getDefaultProvider());
-  if (!provider) {
-    return NextResponse.json(
-      { error: "沒有可測試的 provider" },
-      { status: 400 },
-    );
+  let provider: ProviderSettings;
+  if (body.provider) {
+    provider = body.provider;
+  } else {
+    const def = await getDefaultProvider();
+    if ("error" in def) {
+      return NextResponse.json({ error: def.error }, { status: 503 });
+    }
+    provider = def.provider;
   }
 
   try {

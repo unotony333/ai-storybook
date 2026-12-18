@@ -49,6 +49,7 @@ export async function generateStory(
   provider: ProviderSettings,
   outline: string,
   lang: PromptLang,
+  timeoutMs?: number,
 ): Promise<StoryPage[]> {
   const result = await callAI<{ pages: Partial<StoryPage>[] }>({
     provider,
@@ -57,6 +58,7 @@ export async function generateStory(
     schemaName: storySchema.name,
     schema: storySchema.schema,
     schemaDescription: STORY_SCHEMA_DESC,
+    timeoutMs,
   });
   const pages = Array.isArray(result.pages) ? result.pages : [];
   if (pages.length !== 5) {
@@ -76,10 +78,11 @@ export interface RegenerateArgs {
   pageNumber: number;
   otherPages: StoryPage[];
   userHint?: string;
+  timeoutMs?: number;
 }
 
 export async function regeneratePage(args: RegenerateArgs): Promise<StoryPage> {
-  const { provider, outline, lang, pageNumber, otherPages, userHint } = args;
+  const { provider, outline, lang, pageNumber, otherPages, userHint, timeoutMs } = args;
 
   const system = `${SYSTEM_BASE(outline, lang)}
 
@@ -102,6 +105,7 @@ export async function regeneratePage(args: RegenerateArgs): Promise<StoryPage> {
     schemaName: singlePageSchema.name,
     schema: singlePageSchema.schema,
     schemaDescription: PAGE_SCHEMA_DESC,
+    timeoutMs,
   });
 
   const p = result.page ?? {};

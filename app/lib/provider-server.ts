@@ -1,10 +1,11 @@
 // app/lib/provider-server.ts
 import "server-only";
 import { ProviderSettings } from "./provider";
+import { isAITimeout } from "./ai-call";
 
-// Ranked preference of free OpenRouter models. The picker checks these
-// in order against /v1/models; if none are present (IDs change over
-// time), it falls back to whichever free model OpenRouter lists first.
+// Ranked preference of free OpenRouter models. The picker tries these first
+// (when /v1/models still lists them and they support JSON mode), then any
+// other free model that does. IDs change over time; stale entries are skipped.
 const PREFERRED_FREE_MODELS = [
   "deepseek/deepseek-chat-v3-0324:free",
   "deepseek/deepseek-r1:free",
@@ -13,96 +14,137 @@ const PREFERRED_FREE_MODELS = [
   "qwen/qwen-2.5-72b-instruct:free",
 ];
 
+const MAX_CANDIDATES = 8;
+const MODELS_FETCH_TIMEOUT_MS = 5_000;
+const PING_TIMEOUT_MS = 5_000;
+// Upper bound for the whole pick, so a cold request still leaves most of the
+// route's maxDuration for the actual generation.
+const PICK_BUDGET_MS = 15_000;
+
 interface OpenRouterModel {
   id: string;
   pricing?: { prompt?: string; completion?: string };
+  supported_parameters?: string[];
 }
+
+export type DefaultProviderResult =
+  | { provider: ProviderSettings }
+  | { error: string };
 
 let cached: ProviderSettings | null = null;
 let inFlight: Promise<ProviderSettings | null> | null = null;
 
-async function pingModel(apiKey: string, modelId: string): Promise<boolean> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+async function pingModel(apiKey: string, modelId: string, timeoutMs: number): Promise<boolean> {
   try {
-    const res = await fetch(
-      "https://openrouter.ai/api/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: modelId,
-          messages: [{ role: "user", content: "ok" }],
-          max_tokens: 1,
-        }),
-        signal: controller.signal,
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
+      body: JSON.stringify({
+        model: modelId,
+        messages: [{ role: "user", content: "ok" }],
+        max_tokens: 1,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     return res.ok;
   } catch {
     return false;
-  } finally {
-    clearTimeout(timeout);
   }
+}
+
+function isFreeJSONModel(m: OpenRouterModel): boolean {
+  if (m.pricing?.prompt !== "0" || m.pricing?.completion !== "0") return false;
+  // The default provider uses response_format: json_object. If OpenRouter
+  // tells us what a model supports, skip those that can't take it.
+  if (Array.isArray(m.supported_parameters)) {
+    return m.supported_parameters.includes("response_format");
+  }
+  return true;
+}
+
+export function orderCandidates(models: OpenRouterModel[]): string[] {
+  const ids = models.filter(isFreeJSONModel).map((m) => m.id);
+  const available = new Set(ids);
+  const ordered = PREFERRED_FREE_MODELS.filter((id) => available.has(id));
+  for (const id of ids) {
+    if (ordered.length >= MAX_CANDIDATES) break;
+    if (!ordered.includes(id)) ordered.push(id);
+  }
+  return ordered;
 }
 
 async function pickFreeModel(apiKey: string): Promise<string | null> {
-  const res = await fetch("https://openrouter.ai/api/v1/models");
+  const deadline = Date.now() + PICK_BUDGET_MS;
+  const res = await fetch("https://openrouter.ai/api/v1/models", {
+    signal: AbortSignal.timeout(MODELS_FETCH_TIMEOUT_MS),
+  });
   if (!res.ok) return null;
   const data = (await res.json()) as { data: OpenRouterModel[] };
-  const free = data.data.filter(
-    (m) => m.pricing?.prompt === "0" && m.pricing?.completion === "0",
-  );
-  const freeIds = new Set(free.map((m) => m.id));
+  const candidates = orderCandidates(data.data ?? []);
 
-  const ordered: string[] = [];
-  for (const c of PREFERRED_FREE_MODELS) {
-    if (freeIds.has(c)) ordered.push(c);
+  // Ping one at a time in preference order and stop at the first that works:
+  // every ping spends free-tier quota, so don't fire them all at once.
+  for (const id of candidates) {
+    const left = deadline - Date.now();
+    if (left < 1_000) break;
+    if (await pingModel(apiKey, id, Math.min(PING_TIMEOUT_MS, left))) return id;
+    console.log(`[provider-server] ${id} unavailable`);
   }
-  for (const m of free) {
-    if (!ordered.includes(m.id) && ordered.length < 8) ordered.push(m.id);
-  }
-  if (ordered.length === 0) return null;
-
-  const results = await Promise.all(
-    ordered.map(async (id) => ({ id, ok: await pingModel(apiKey, id) })),
-  );
-  for (const r of results) {
-    if (!r.ok) console.log(`[provider-server] ${r.id} unavailable`);
-  }
-  return results.find((r) => r.ok)?.id ?? null;
+  return null;
 }
 
-export async function getDefaultProvider(): Promise<ProviderSettings | null> {
+export async function getDefaultProvider(): Promise<DefaultProviderResult> {
   const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) return null;
-  if (cached) return cached;
+  if (!apiKey) return { error: "請點右上角設定 AI 供應商" };
+  if (cached) return { provider: cached };
 
   const override = process.env.OPENROUTER_DEFAULT_MODEL;
   if (override) {
     cached = buildProvider(apiKey, override);
-    return cached;
+    return { provider: cached };
   }
 
-  if (inFlight) return inFlight;
-  inFlight = (async () => {
-    try {
-      const model = await pickFreeModel(apiKey);
-      if (!model) return null;
-      console.log(`[provider-server] selected default model: ${model}`);
-      cached = buildProvider(apiKey, model);
-      return cached;
-    } catch (e) {
-      console.error("[provider-server] pickFreeModel failed:", e);
-      return null;
-    } finally {
-      inFlight = null;
-    }
-  })();
-  return inFlight;
+  if (!inFlight) {
+    inFlight = (async () => {
+      try {
+        const model = await pickFreeModel(apiKey);
+        if (!model) return null;
+        console.log(`[provider-server] selected default model: ${model}`);
+        cached = buildProvider(apiKey, model);
+        return cached;
+      } catch (e) {
+        console.error("[provider-server] pickFreeModel failed:", e);
+        return null;
+      } finally {
+        inFlight = null;
+      }
+    })();
+  }
+  const provider = await inFlight;
+  return provider
+    ? { provider }
+    : { error: "目前沒有可用的免費模型（可能額度用完或服務忙碌），請稍後再試，或在右上角設定自己的 AI 供應商。" };
+}
+
+// Call when a request on the auto-picked default model failed in a way that
+// suggests the model itself is the problem, so the next request picks again
+// instead of reusing it for the life of the instance.
+export function reportDefaultProviderFailure(model: string, e: unknown): void {
+  if (process.env.OPENROUTER_DEFAULT_MODEL) return; // pinned on purpose
+  if (cached?.model !== model) return;
+  const status = (e as { status?: number })?.status;
+  const modelProblem =
+    status === 404 ||
+    status === 429 ||
+    isAITimeout(e) ||
+    (e instanceof Error && e.message === "AI 回傳空內容");
+  if (modelProblem) {
+    console.log(`[provider-server] dropping default model ${model} after failure`);
+    cached = null;
+  }
 }
 
 function buildProvider(apiKey: string, model: string): ProviderSettings {

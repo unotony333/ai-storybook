@@ -1,10 +1,13 @@
 // app/api/generate/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { generateStory } from "@/app/lib/openai";
-import { friendlyAIError } from "@/app/lib/ai-call";
+import { friendlyAIError, remainingAITimeout } from "@/app/lib/ai-call";
 import { MAX_OUTLINE_LENGTH, type PromptLang } from "@/app/lib/types";
 import { type ProviderSettings } from "@/app/lib/provider";
-import { getDefaultProvider } from "@/app/lib/provider-server";
+import {
+  getDefaultProvider,
+  reportDefaultProviderFailure,
+} from "@/app/lib/provider-server";
 
 interface Body {
   outline?: string;
@@ -16,6 +19,7 @@ interface Body {
 export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
+  const startedAt = Date.now();
   let body: Body;
   try {
     body = await req.json();
@@ -46,19 +50,29 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const provider = body.provider ?? (await getDefaultProvider());
-  if (!provider) {
-    return NextResponse.json(
-      { error: "請點右上角設定 AI 供應商" },
-      { status: 503 },
-    );
+  let provider: ProviderSettings;
+  const usingDefault = !body.provider;
+  if (body.provider) {
+    provider = body.provider;
+  } else {
+    const def = await getDefaultProvider();
+    if ("error" in def) {
+      return NextResponse.json({ error: def.error }, { status: 503 });
+    }
+    provider = def.provider;
   }
 
   try {
-    const pages = await generateStory(provider, outline, promptLang);
+    const pages = await generateStory(
+      provider,
+      outline,
+      promptLang,
+      remainingAITimeout(startedAt),
+    );
     return NextResponse.json({ pages });
   } catch (e) {
     console.error("[/api/generate]", e);
+    if (usingDefault) reportDefaultProviderFailure(provider.model, e);
     return NextResponse.json(
       { error: friendlyAIError(e) },
       { status: 500 },
