@@ -6,8 +6,9 @@ import { isAITimeout } from "./ai-call";
 // There is no hard-coded model list: free models come and go too often (a
 // list written in 2026-05 had no live entry by 2026-12). The picker reads the
 // free models from /v1/models and ranks them by OpenRouter's own live stats
-// for the last 30 minutes (uptime, latency, throughput) from each model's
-// /endpoints. Those are metadata calls and spend no free-tier quota.
+// for the last 30 minutes from each model's /endpoints: uptime and expected
+// speed filter, request count orders (most used first). Those are metadata
+// calls and spend no free-tier quota.
 
 // Nearly every free model is a reasoning model, and with thinking on they
 // often outlast the route's ~55s budget. Ask OpenRouter to turn it off. Some
@@ -42,6 +43,19 @@ export interface EndpointStats {
   uptime_last_30m?: number | null;
   latency_last_30m?: { p50?: number | null } | null; // ms to first token
   throughput_last_30m?: { p50?: number | null } | null; // tokens per second
+  perf_last_30m_by_workload?: {
+    text_generation?: { request_count?: number | null } | null;
+  } | null;
+}
+
+/** Requests served in the last 30 minutes by endpoints that are mostly up. */
+export function recentRequests(endpoints: EndpointStats[]): number {
+  let total = 0;
+  for (const e of endpoints) {
+    if ((e.uptime_last_30m ?? 100) < MIN_UPTIME_30M) continue;
+    total += e.perf_last_30m_by_workload?.text_generation?.request_count ?? 0;
+  }
+  return total;
 }
 
 export type DefaultProviderResult =
@@ -151,24 +165,33 @@ export function expectedSeconds(endpoints: EndpointStats[]): number | null {
   return sawStats ? Infinity : null;
 }
 
+export interface RankedCandidate {
+  id: string;
+  seconds: number | null;
+  requests: number;
+}
+
 /**
- * Order candidates fastest first by expected duration. Models without stats
- * keep OpenRouter's order after the measured ones; models expected to be too
- * slow, or mostly down, are dropped.
+ * Drop models expected to be too slow or mostly down, then put the most used
+ * first: heavy traffic means the host has capacity and the model is known to
+ * work for many apps. Expected speed breaks ties. Models without stats keep
+ * OpenRouter's order after the measured ones.
  */
 export function rankCandidates(
   ids: string[],
   stats: Map<string, EndpointStats[] | null>,
-): { id: string; seconds: number | null }[] {
-  const measured: { id: string; seconds: number }[] = [];
-  const unknown: { id: string; seconds: null }[] = [];
+): RankedCandidate[] {
+  const measured: (RankedCandidate & { seconds: number })[] = [];
+  const unknown: RankedCandidate[] = [];
   for (const id of ids) {
     const eps = stats.get(id);
     const seconds = eps ? expectedSeconds(eps) : null;
-    if (seconds === null) unknown.push({ id, seconds: null });
-    else if (seconds <= MAX_EXPECTED_SECONDS) measured.push({ id, seconds });
+    if (seconds === null) unknown.push({ id, seconds: null, requests: 0 });
+    else if (seconds <= MAX_EXPECTED_SECONDS) {
+      measured.push({ id, seconds, requests: recentRequests(eps!) });
+    }
   }
-  measured.sort((a, b) => a.seconds - b.seconds);
+  measured.sort((a, b) => b.requests - a.requests || a.seconds - b.seconds);
   return [...measured, ...unknown].slice(0, MAX_CANDIDATES);
 }
 
@@ -206,11 +229,15 @@ async function pickFreeModel(apiKey: string): Promise<PickedModel | null> {
   const ranked = rankCandidates(ids, stats);
   console.log(
     `[provider-server] ranked: ${ranked
-      .map((c) => `${c.id} (${c.seconds === null ? "no stats" : `~${Math.round(c.seconds)}s`})`)
+      .map((c) =>
+        c.seconds === null
+          ? `${c.id} (no stats)`
+          : `${c.id} (${c.requests} req/30m, ~${Math.round(c.seconds)}s)`,
+      )
       .join(", ") || "none"}`,
   );
 
-  // Ping one at a time, fastest first, and stop at the first that works:
+  // Ping one at a time, most used first, and stop at the first that works:
   // every ping spends free-tier quota, so don't fire them all at once.
   for (const { id } of ranked) {
     if (deadline - Date.now() < 1_000) break;
