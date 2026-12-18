@@ -6,12 +6,15 @@ import { isAITimeout } from "./ai-call";
 // Ranked preference of free OpenRouter models. The picker tries these first
 // (when /v1/models still lists them and they support JSON mode), then any
 // other free model that does. IDs change over time; stale entries are skipped.
+// Only fast, non-reasoning models: a reasoning model "thinks" before writing
+// and easily blows the route's ~55s budget for a 5-page story.
 const PREFERRED_FREE_MODELS = [
-  "deepseek/deepseek-chat-v3-0324:free",
-  "deepseek/deepseek-r1:free",
-  "meta-llama/llama-3.3-70b-instruct:free",
   "google/gemini-2.0-flash-exp:free",
+  "meta-llama/llama-3.3-70b-instruct:free",
+  "mistralai/mistral-small-3.2-24b-instruct:free",
+  "google/gemma-3-27b-it:free",
   "qwen/qwen-2.5-72b-instruct:free",
+  "deepseek/deepseek-chat-v3-0324:free",
 ];
 
 const MAX_CANDIDATES = 8;
@@ -65,8 +68,20 @@ function isFreeJSONModel(m: OpenRouterModel): boolean {
   return true;
 }
 
+// OpenRouter lists "reasoning" / "include_reasoning" for thinking models.
+function isReasoningModel(m: OpenRouterModel): boolean {
+  const p = m.supported_parameters ?? [];
+  return p.includes("reasoning") || p.includes("include_reasoning");
+}
+
 export function orderCandidates(models: OpenRouterModel[]): string[] {
-  const ids = models.filter(isFreeJSONModel).map((m) => m.id);
+  const usable = models.filter(isFreeJSONModel);
+  // Fallback order: non-reasoning models first, reasoning ones only as a last
+  // resort (stable sort keeps OpenRouter's order within each group).
+  const ids = [
+    ...usable.filter((m) => !isReasoningModel(m)),
+    ...usable.filter(isReasoningModel),
+  ].map((m) => m.id);
   const available = new Set(ids);
   const ordered = PREFERRED_FREE_MODELS.filter((id) => available.has(id));
   for (const id of ids) {
