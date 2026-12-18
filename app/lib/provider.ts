@@ -10,6 +10,8 @@ export interface ProviderSettings {
   isLocal: boolean;
   structuredOutput: StructuredOutputMode;
   headers?: Record<string, string>;
+  /** Extra provider-specific fields merged into the chat completion request. */
+  extraBody?: Record<string, unknown>;
 }
 
 export interface ProviderPreset {

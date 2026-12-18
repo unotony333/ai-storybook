@@ -10,8 +10,8 @@ import {
 } from "@/app/lib/types";
 import { type ProviderSettings } from "@/app/lib/provider";
 import {
-  getDefaultProvider,
-  reportDefaultProviderFailure,
+  NoDefaultProviderError,
+  withDefaultProvider,
 } from "@/app/lib/provider-server";
 
 interface Body {
@@ -74,20 +74,8 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let provider: ProviderSettings;
-  const usingDefault = !body.provider;
-  if (body.provider) {
-    provider = body.provider;
-  } else {
-    const def = await getDefaultProvider();
-    if ("error" in def) {
-      return NextResponse.json({ error: def.error }, { status: 503 });
-    }
-    provider = def.provider;
-  }
-
-  try {
-    const page = await regeneratePage({
+  const run = (provider: ProviderSettings) =>
+    regeneratePage({
       provider,
       outline,
       lang: promptLang,
@@ -96,10 +84,17 @@ export async function POST(req: NextRequest) {
       userHint: userHint?.trim() || undefined,
       timeoutMs: remainingAITimeout(startedAt),
     });
+
+  try {
+    const page = body.provider
+      ? await run(body.provider)
+      : await withDefaultProvider(startedAt, run);
     return NextResponse.json({ page });
   } catch (e) {
+    if (e instanceof NoDefaultProviderError) {
+      return NextResponse.json({ error: e.message }, { status: 503 });
+    }
     console.error("[/api/regenerate]", e);
-    if (usingDefault) reportDefaultProviderFailure(provider.model, e);
     return NextResponse.json(
       { error: friendlyAIError(e) },
       { status: 500 },

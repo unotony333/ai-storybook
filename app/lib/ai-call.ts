@@ -59,6 +59,7 @@ export async function callAI<T>(opts: CallAIOptions): Promise<T> {
           { role: "user", content: userMessage },
         ],
         ...(responseFormat ? { response_format: responseFormat } : {}),
+        ...provider.extraBody,
       },
       deadline ? { signal: deadline } : undefined,
     );

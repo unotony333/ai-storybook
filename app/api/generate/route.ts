@@ -5,8 +5,8 @@ import { friendlyAIError, remainingAITimeout } from "@/app/lib/ai-call";
 import { MAX_OUTLINE_LENGTH, type PromptLang } from "@/app/lib/types";
 import { type ProviderSettings } from "@/app/lib/provider";
 import {
-  getDefaultProvider,
-  reportDefaultProviderFailure,
+  NoDefaultProviderError,
+  withDefaultProvider,
 } from "@/app/lib/provider-server";
 
 interface Body {
@@ -50,29 +50,19 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let provider: ProviderSettings;
-  const usingDefault = !body.provider;
-  if (body.provider) {
-    provider = body.provider;
-  } else {
-    const def = await getDefaultProvider();
-    if ("error" in def) {
-      return NextResponse.json({ error: def.error }, { status: 503 });
-    }
-    provider = def.provider;
-  }
+  const run = (provider: ProviderSettings) =>
+    generateStory(provider, outline, promptLang, remainingAITimeout(startedAt));
 
   try {
-    const pages = await generateStory(
-      provider,
-      outline,
-      promptLang,
-      remainingAITimeout(startedAt),
-    );
+    const pages = body.provider
+      ? await run(body.provider)
+      : await withDefaultProvider(startedAt, run);
     return NextResponse.json({ pages });
   } catch (e) {
+    if (e instanceof NoDefaultProviderError) {
+      return NextResponse.json({ error: e.message }, { status: 503 });
+    }
     console.error("[/api/generate]", e);
-    if (usingDefault) reportDefaultProviderFailure(provider.model, e);
     return NextResponse.json(
       { error: friendlyAIError(e) },
       { status: 500 },
