@@ -39,6 +39,8 @@ const SYSTEM_BASE = (input: string, imagePromptLang: PromptLang) => {
 **語言要求（最重要，違反視為失敗）**：text 欄位的語言與書寫系統必須與使用者輸入完全相同；如果使用者用繁體中文，禁止輸出簡體字（反之亦然）。`;
 };
 
+const INCOMPLETE_MSG = "AI 回傳的內容不完整（有空白頁），請重試或改用其他模型";
+
 const STORY_SCHEMA_DESC =
   '回傳 JSON：{ "pages": [{ "pageNumber": 1..5, "text": "...", "imagePrompt": "..." }, ...] }，pages 必須正好 5 個元素，pageNumber 依序 1 到 5。';
 
@@ -49,6 +51,7 @@ export async function generateStory(
   provider: ProviderSettings,
   outline: string,
   lang: PromptLang,
+  timeoutMs?: number,
 ): Promise<StoryPage[]> {
   const result = await callAI<{ pages: Partial<StoryPage>[] }>({
     provider,
@@ -57,16 +60,20 @@ export async function generateStory(
     schemaName: storySchema.name,
     schema: storySchema.schema,
     schemaDescription: STORY_SCHEMA_DESC,
+    timeoutMs,
   });
   const pages = Array.isArray(result.pages) ? result.pages : [];
   if (pages.length !== 5) {
     throw new Error(`AI 回傳 ${pages.length} 頁而非 5 頁，請改用其他模型或結構化模式`);
   }
-  return pages.map((p, i) => ({
+  const story = pages.map((p, i) => ({
     pageNumber: i + 1,
-    text: typeof p.text === "string" ? p.text : "",
-    imagePrompt: typeof p.imagePrompt === "string" ? p.imagePrompt : "",
+    text: typeof p.text === "string" ? p.text.trim() : "",
+    imagePrompt: typeof p.imagePrompt === "string" ? p.imagePrompt.trim() : "",
   }));
+  // Some free models return the right shape with empty strings.
+  if (story.some((p) => !p.text)) throw new Error(INCOMPLETE_MSG);
+  return story;
 }
 
 export interface RegenerateArgs {
@@ -76,10 +83,11 @@ export interface RegenerateArgs {
   pageNumber: number;
   otherPages: StoryPage[];
   userHint?: string;
+  timeoutMs?: number;
 }
 
 export async function regeneratePage(args: RegenerateArgs): Promise<StoryPage> {
-  const { provider, outline, lang, pageNumber, otherPages, userHint } = args;
+  const { provider, outline, lang, pageNumber, otherPages, userHint, timeoutMs } = args;
 
   const system = `${SYSTEM_BASE(outline, lang)}
 
@@ -102,12 +110,15 @@ export async function regeneratePage(args: RegenerateArgs): Promise<StoryPage> {
     schemaName: singlePageSchema.name,
     schema: singlePageSchema.schema,
     schemaDescription: PAGE_SCHEMA_DESC,
+    timeoutMs,
   });
 
   const p = result.page ?? {};
-  return {
+  const page = {
     pageNumber,
-    text: typeof p.text === "string" ? p.text : "",
-    imagePrompt: typeof p.imagePrompt === "string" ? p.imagePrompt : "",
+    text: typeof p.text === "string" ? p.text.trim() : "",
+    imagePrompt: typeof p.imagePrompt === "string" ? p.imagePrompt.trim() : "",
   };
+  if (!page.text) throw new Error(INCOMPLETE_MSG);
+  return page;
 }

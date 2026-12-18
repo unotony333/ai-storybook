@@ -9,29 +9,64 @@ export interface CallAIOptions {
   schemaName: string;
   schema: Record<string, unknown>;
   schemaDescription: string;
+  /** Server-side request timeout; defaults to SERVER_AI_TIMEOUT_MS. */
+  timeoutMs?: number;
+}
+
+// API routes set maxDuration = 60. Keep AI calls inside this budget so the
+// route can still answer with a JSON error before the platform kills it.
+export const ROUTE_BUDGET_MS = 55_000;
+const SERVER_AI_TIMEOUT_MS = 50_000;
+const MIN_AI_TIMEOUT_MS = 5_000;
+
+/** Time left for the AI call, given when the route started handling the request. */
+export function remainingAITimeout(startedAt: number): number {
+  return Math.max(MIN_AI_TIMEOUT_MS, ROUTE_BUDGET_MS - (Date.now() - startedAt));
 }
 
 export async function callAI<T>(opts: CallAIOptions): Promise<T> {
-  const { provider, systemPrompt, userMessage, schemaName, schema, schemaDescription } = opts;
+  const { provider, systemPrompt, userMessage, schemaName, schema, schemaDescription, timeoutMs } = opts;
+
+  const isServer = typeof window === "undefined";
+  // On the server, fail before the platform's maxDuration (60s) kills the
+  // function, so the client gets a JSON error instead of a plain-text page.
+  // The SDK's own `timeout` is not enough: it stops counting once response
+  // headers arrive, and OpenRouter sends headers at once and then keeps the
+  // body open with whitespace until the model finishes. An AbortSignal also
+  // cancels reading the body.
+  const deadline = isServer
+    ? AbortSignal.timeout(timeoutMs ?? SERVER_AI_TIMEOUT_MS)
+    : undefined;
 
   const client = new OpenAI({
     baseURL: provider.baseURL,
     apiKey: provider.apiKey || "no-key",
     defaultHeaders: provider.headers,
     dangerouslyAllowBrowser: true,
+    ...(isServer ? { maxRetries: 0 } : {}),
   });
 
   const finalSystem = buildSystemPrompt(systemPrompt, provider.structuredOutput, schemaDescription);
   const responseFormat = buildResponseFormat(provider.structuredOutput, schemaName, schema);
 
-  const completion = await client.chat.completions.create({
-    model: provider.model,
-    messages: [
-      { role: "system", content: finalSystem },
-      { role: "user", content: userMessage },
-    ],
-    ...(responseFormat ? { response_format: responseFormat } : {}),
-  });
+  let completion: OpenAI.Chat.Completions.ChatCompletion;
+  try {
+    completion = await client.chat.completions.create(
+      {
+        model: provider.model,
+        messages: [
+          { role: "system", content: finalSystem },
+          { role: "user", content: userMessage },
+        ],
+        ...(responseFormat ? { response_format: responseFormat } : {}),
+        ...provider.extraBody,
+      },
+      deadline ? { signal: deadline } : undefined,
+    );
+  } catch (e) {
+    if (deadline?.aborted) throw new OpenAI.APIConnectionTimeoutError();
+    throw e;
+  }
 
   const message = completion.choices[0]?.message as
     | { content?: string | null; reasoning_content?: string | null; reasoning?: string | null }
@@ -89,6 +124,15 @@ function buildResponseFormat(
   return undefined;
 }
 
+// instanceof alone misses the error when two copies of the SDK are loaded
+// (ESM + CJS), and the SDK leaves .name as plain "Error".
+export function isAITimeout(e: unknown): boolean {
+  return (
+    e instanceof OpenAI.APIConnectionTimeoutError ||
+    (e as object | null)?.constructor?.name === "APIConnectionTimeoutError"
+  );
+}
+
 export function friendlyAIError(e: unknown): string {
   const status = (e as { status?: number })?.status;
   const baseMsg = e instanceof Error ? e.message : "未知錯誤";
@@ -100,6 +144,9 @@ export function friendlyAIError(e: unknown): string {
   }
   if (status === 403) {
     return "權限不足 (403)：API Key 沒有存取此模型的權限。";
+  }
+  if (isAITimeout(e)) {
+    return "AI 回應逾時：模型太慢或忙碌中，請稍後再試，或在右上角改用其他模型。";
   }
   if (status === 404) {
     return "找不到模型或端點 (404)：請確認 Base URL 與模型名稱正確。";

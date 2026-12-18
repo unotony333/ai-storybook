@@ -1,7 +1,7 @@
 // app/api/regenerate/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { regeneratePage } from "@/app/lib/openai";
-import { friendlyAIError } from "@/app/lib/ai-call";
+import { friendlyAIError, remainingAITimeout } from "@/app/lib/ai-call";
 import {
   MAX_OUTLINE_LENGTH,
   PAGE_COUNT,
@@ -9,7 +9,10 @@ import {
   type StoryPage,
 } from "@/app/lib/types";
 import { type ProviderSettings } from "@/app/lib/provider";
-import { getDefaultProvider } from "@/app/lib/provider-server";
+import {
+  NoDefaultProviderError,
+  withDefaultProvider,
+} from "@/app/lib/provider-server";
 
 interface Body {
   outline?: string;
@@ -20,7 +23,11 @@ interface Body {
   provider?: ProviderSettings;
 }
 
+// Free models can be slow; give the function room instead of the platform default.
+export const maxDuration = 60;
+
 export async function POST(req: NextRequest) {
+  const startedAt = Date.now();
   let body: Body;
   try {
     body = await req.json();
@@ -67,25 +74,26 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const provider = body.provider ?? (await getDefaultProvider());
-  if (!provider) {
-    return NextResponse.json(
-      { error: "請點右上角設定 AI 供應商" },
-      { status: 503 },
-    );
-  }
-
-  try {
-    const page = await regeneratePage({
+  const run = (provider: ProviderSettings) =>
+    regeneratePage({
       provider,
       outline,
       lang: promptLang,
       pageNumber,
       otherPages,
       userHint: userHint?.trim() || undefined,
+      timeoutMs: remainingAITimeout(startedAt),
     });
+
+  try {
+    const page = body.provider
+      ? await run(body.provider)
+      : await withDefaultProvider(startedAt, run);
     return NextResponse.json({ page });
   } catch (e) {
+    if (e instanceof NoDefaultProviderError) {
+      return NextResponse.json({ error: e.message }, { status: 503 });
+    }
     console.error("[/api/regenerate]", e);
     return NextResponse.json(
       { error: friendlyAIError(e) },

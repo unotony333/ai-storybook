@@ -17,7 +17,7 @@ https://ai-storybook-sand.vercel.app/
 - **三種結構化輸出模式**：`json_schema`（嚴格）/ `json_object`（寬鬆 + prompt 引導）/ `none`（純 prompt）
 - **localStorage 持久化**：草稿與 provider 設定都存瀏覽器，重整不丟
 - **連線測試**：設定 modal 內可先 ping 確認 provider 可用
-- **免費 OpenRouter model 自動挑選**：未設定 provider 時，server 會 fetch OpenRouter `/v1/models` 並對偏好清單做 1-token ping，挑出當下實際可用的免費 model
+- **免費 OpenRouter model 自動挑選**：未設定 provider 時，server 會即時抓 OpenRouter 的免費模型表，依每個模型最近 30 分鐘的即時統計篩選（可用率、估計生成時間）並以使用量（請求數）由多到少排序（不寫死模型清單），再逐一做 1-token ping 挑出當下可用的；失敗的模型會冷卻 5 分鐘並自動換下一個
 
 ## Tech Stack
 

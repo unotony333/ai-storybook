@@ -9,6 +9,9 @@ interface Body {
   provider?: ProviderSettings;
 }
 
+// Free models can be slow; give the function room instead of the platform default.
+export const maxDuration = 60;
+
 export async function POST(req: NextRequest) {
   let body: Body;
   try {
@@ -24,12 +27,15 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const provider = body.provider ?? (await getDefaultProvider());
-  if (!provider) {
-    return NextResponse.json(
-      { error: "沒有可測試的 provider" },
-      { status: 400 },
-    );
+  let provider: ProviderSettings;
+  if (body.provider) {
+    provider = body.provider;
+  } else {
+    const def = await getDefaultProvider();
+    if ("error" in def) {
+      return NextResponse.json({ error: def.error }, { status: 503 });
+    }
+    provider = def.provider;
   }
 
   try {
